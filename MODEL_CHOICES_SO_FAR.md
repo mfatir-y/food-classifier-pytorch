@@ -11,6 +11,7 @@ It is meant to support later writing about the project by showing what was added
 - A prediction script that loads a saved checkpoint and returns top-k class probabilities.
 - Training code that handles device placement, history tracking, checkpoint saving, and plotting.
 - Notebook cells that test each model and load saved `.pt` weights for later comparison.
+- A GPU profiling and benchmarking setup for the served ResNet model (see "GPU Inference Profiling").
 
 ## Model Additions
 
@@ -194,6 +195,84 @@ How it was added:
 Why it was added:
 - Gives readable results for terminal output and later API responses.
 - Makes the prediction output easy to compare across images.
+
+## GPU Inference Profiling
+
+### Benchmark harness
+
+What was added:
+- `benchmarks/` with a shared harness (`common.py`), an inference benchmark, and three profilers (GPU kernels, DataLoader, single-image request).
+
+How it was added:
+- Every script loads the model, builds inputs and times through `common.py`.
+- Timing calls `torch.cuda.synchronize()` around each forward pass, discards 20 warm-up runs, and reports the median and p90 of 100 runs.
+- Each optimization is a command-line flag, and each configuration runs in its own process.
+- Every result row records the GPU, PyTorch, CUDA and cuDNN versions.
+
+Why it was added:
+- GPU calls are asynchronous, so timing without synchronize only measures how long it takes to queue the work.
+- Warm-up removes one-off costs (cuDNN algorithm search, memory allocation); the median ignores outlier runs.
+- Separate processes stop one configuration's settings or compiled kernels from affecting the next.
+- Recording the environment keeps laptop and Colab numbers from being mixed up.
+
+### Laptop for development, Colab for the numbers
+
+What was added:
+- A split: code, debugging and correctness tests on the laptop (RTX 4060); all reported benchmark numbers on one Colab GPU (L4).
+
+How it was added:
+- `scripts/make_val_subset.py` zips only the 2,500 test images of the 10 classes for upload to Colab.
+- `notebooks/Food101_Profiling.ipynb` clones the branch and runs every benchmark in one session.
+
+Why it was added:
+- All numbers in the results table come from one GPU and one PyTorch version, so they are comparable.
+- `torch.compile` needs Triton, which isn't supported on native Windows, so it can only be measured on Linux.
+- Debugging locally avoids spending Colab compute on mistakes.
+- On Colab, `requirements.txt` must not be installed: it pins CPU-only PyTorch and would replace Colab's GPU build.
+
+### Correctness gate before speed
+
+What was added:
+- `tests/test_inference_optimizations.py`, which runs all 2,500 test images through each optimized variant.
+
+How it was added:
+- A baseline test reproduces the documented 86.4% FP32 accuracy.
+- Each variant must agree with FP32's top-1 prediction on at least 99.5% of images (98.5% for bf16) and stay within 0.5 points of FP32 accuracy.
+
+Why it was added:
+- A faster model that gives different answers isn't an improvement.
+- The baseline test caught a real problem: re-running the training notebook had overwritten `best_resnet.pt` with an 80.08% model.
+- bf16 got a lower agreement bar after measurement: it changed 25 predictions against fp16's 2 (bf16 keeps 8 bits of precision, fp16 11), but accuracy did not drop (86.64% vs 86.44%). The accuracy check stays equally strict for every variant.
+
+### Which optimizations were measured, and in what order
+
+What was added:
+- Configurations tested one change at a time: TF32 off (strict FP32), baseline, cuDNN benchmark, channels_last, fp16 autocast, channels_last + fp16, channels_last + bf16, and `torch.compile` in default, max-autotune and reduce-overhead modes.
+
+How it was added:
+- `bench_inference.py` flags, run at batch sizes 1, 8, 32 and 128.
+
+Why it was added:
+- Batch 1 is what the API sees (one upload at a time); large batches show maximum throughput. Optimizations often help one and not the other.
+- The kernel profile showed about half of GPU time in batch norm, add and ReLU, which pointed at kernel fusion (`torch.compile`) as the most promising change.
+
+### What the results led to
+
+- **fp16 over bf16**: same speed at large batches, slower at small ones, and it changes far fewer predictions.
+- **channels_last only together with fp16**: alone it gave no gain in FP32; with fp16 it adds about 10% at batch 32–128.
+- **cuDNN benchmark not needed for gains**: this model's input shapes don't change, so it gave 1.00×.
+- **`torch.compile` with `reduce-overhead` as the best option**: 3.4× at batch 32–128 from fusion, and 4.5× at batch 1 because CUDA graphs remove the CPU cost of launching ~236 kernels per pass. Its first call takes ~13 s to compile.
+- **`max-autotune` rejected on the L4**: ~41 s of compiling for no gain, because the GPU has too few SMs for its GEMM tuning.
+- **TF32 kept on (PyTorch default)**: 1.25× at batch 32 over strict FP32.
+
+### Not applied to the live deployment
+
+What was decided:
+- The FastAPI app and the Render deployment are unchanged.
+
+Why:
+- The live Render deployment runs on CPU with CPU-only PyTorch, so these GPU optimizations don't apply to it.
+- For large uploads, CPU image decoding and preprocessing already take longer than the forward pass (e.g. 14.6 ms decode + 4.3 ms preprocess against 7.3 ms forward for a 1.2 MB PNG on Colab). Speeding up the model alone wouldn't make those requests much faster.
 
 ## Older Facts Worth Preserving
 
