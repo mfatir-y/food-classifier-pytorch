@@ -24,6 +24,11 @@ foodClassifier/          Python package — models, data, training, inference, A
 
 food-cnn.ipynb            Working notebook: data → model checks → training → evaluation
 
+benchmarks/               GPU inference benchmarks and profilers (see "GPU inference performance")
+tests/                    Checks that GPU optimizations keep predictions and accuracy
+scripts/                  make_val_subset.py — zips the 10-class test split for Colab
+notebooks/                Food101_Profiling.ipynb — the Colab (L4) benchmark run
+
 food-classifier-web/      Next.js (App Router) + TypeScript frontend
   app/page.tsx               Page state/orchestration
   app/components/            UploadZone, ResultsPanel, HistoryPanel
@@ -64,6 +69,104 @@ Inference (`foodClassifier/predict.py`) applies the same preprocessing used for 
 ```bash
 python -m foodClassifier.predict path/to/image.jpg
 ```
+
+## GPU inference performance
+
+How fast the served ResNet-50 model runs on a GPU, and which optimizations make it faster. Every optimization was checked against FP32 on all 2,500 test images before being timed: the top-1 prediction must match on ≥99.5% of images (≥98.5% for bf16) and accuracy must stay within 0.5 points of 86.4%.
+
+**Hardware:** NVIDIA L4, PyTorch 2.14.1, CUDA 13.0 (Google Colab).
+
+> **Note:** the live Render deployment runs on **CPU** (`requirements.txt` installs CPU-only PyTorch), so these GPU numbers describe what the model can do on a GPU, not the latency of the live demo.
+
+### Median latency (ms per batch)
+
+| Config | bs=1 | bs=8 | bs=32 | bs=128 |
+|---|---|---|---|---|
+| strict_fp32 (TF32 off) | 5.78 | 11.89 | 52.49 | 231.05 |
+| baseline (TF32 on) | 6.59 | 7.83 | 41.92 | 194.26 |
+| cudnn_bench | 6.79 | 7.53 | 41.35 | 194.32 |
+| channels_last | 6.79 | 7.29 | 40.98 | 193.34 |
+| amp_fp16 | 7.82 | 7.86 | 19.91 | 100.32 |
+| cl_amp_fp16 | 7.67 | 7.59 | 18.06 | 89.87 |
+| cl_amp_bf16 | 8.56 | 8.43 | 17.33 | 89.55 |
+| compile_default | 3.25 | 3.31 | 12.24 | 56.49 |
+| compile_max_autotune | 1.45 | 3.02 | 12.47 | 58.86 |
+| compile_reduce_overhead | 1.48 | 2.96 | 12.04 | 56.79 |
+
+All configs after baseline have cuDNN benchmark on; the compile configs also use channels_last + fp16.
+
+### Speed-up vs baseline
+
+| Config | bs=1 | bs=8 | bs=32 | bs=128 |
+|---|---|---|---|---|
+| strict_fp32 | 1.14 | 0.66 | 0.80 | 0.84 |
+| cudnn_bench | 0.97 | 1.04 | 1.01 | 1.00 |
+| channels_last | 0.97 | 1.07 | 1.02 | 1.00 |
+| amp_fp16 | 0.84 | 1.00 | 2.11 | 1.94 |
+| cl_amp_fp16 | 0.86 | 1.03 | 2.32 | 2.16 |
+| cl_amp_bf16 | 0.77 | 0.93 | 2.42 | 2.17 |
+| compile_default | 2.03 | 2.37 | 3.42 | 3.44 |
+| compile_max_autotune | 4.54 | 2.59 | 3.36 | 3.30 |
+| compile_reduce_overhead | 4.46 | 2.65 | 3.48 | 3.42 |
+
+### Throughput (img/s)
+
+| Config | bs=1 | bs=8 | bs=32 | bs=128 |
+|---|---|---|---|---|
+| baseline | 152 | 1022 | 763 | 659 |
+| cl_amp_fp16 | 130 | 1054 | 1772 | 1424 |
+| compile_reduce_overhead | 677 | 2704 | 2658 | 2254 |
+
+### One-time compile cost (first call, seconds)
+
+| Config | bs=1 | bs=8 | bs=32 | bs=128 |
+|---|---|---|---|---|
+| baseline | 0.41 | 0.07 | 0.04 | 0.19 |
+| cl_amp_fp16 | 2.93 | 0.97 | 1.03 | 1.40 |
+| compile_default | 14.58 | 15.42 | 15.44 | 16.20 |
+| compile_max_autotune | 42.25 | 40.66 | 40.86 | 41.02 |
+| compile_reduce_overhead | 12.75 | 12.75 | 13.06 | 13.21 |
+
+### GPU time by operation (batch 32, 5 forward passes)
+
+| Operation | baseline (ms) | share | cl_amp_fp16 (ms) | share |
+|---|---|---|---|---|
+| Convolution | 84.81 | 42.20% | 28.40 | 34.09% |
+| Batch norm | 43.18 | 21.48% | 25.76 | 30.92% |
+| Add | 37.84 | 18.83% | 13.06 | 15.67% |
+| ReLU | 30.61 | 15.23% | 9.97 | 11.97% |
+| NCHW→NHWC layout conversion | 13.81 | 6.87% | — | — |
+| Max pool | 4.11 | 2.05% | 2.77 | 3.33% |
+| Copy (autocast casts) | — | — | 3.23 | 3.88% |
+| **Total** | **200.98** | | **83.31** | |
+
+### Takeaways
+
+- **`torch.compile` gives the largest gain** (3.4× at batch 32–128): batch norm, add and ReLU take about half the GPU time, and compile fuses them into fewer kernels.
+- **At batch 1 the GPU waits on the CPU** to launch ~236 kernels per forward pass. CUDA graphs (`reduce-overhead`) remove that cost: 6.59 → 1.48 ms. fp16 alone doesn't help at batch 1.
+- **fp16 + channels_last is the best setting without compile** (2.3× at batch 32). cuDNN benchmark and channels_last alone change nothing.
+- **`max-autotune` isn't worth it on the L4**: 41 s of compiling for no gain, because the L4 has too few SMs for its GEMM tuning.
+
+### Profiler traces (batch 32, one forward pass)
+
+Top: CPU thread issuing work. Bottom: GPU stream running kernels.
+
+Baseline (FP32/TF32):
+![Baseline trace](benchmarks/perfetto_traces/baseline_bs32_trace.png)
+
+channels_last + fp16:
+![channels_last + fp16 trace](benchmarks/perfetto_traces/best_bs32_trace.png)
+
+### Reproduce
+
+```bash
+python -m benchmarks.bench_inference --name baseline
+python -m benchmarks.bench_inference --name compile_reduce_overhead --cudnn-benchmark --channels-last --amp fp16 --compile reduce-overhead
+python -m benchmarks.profile_inference --name baseline_bs32
+FOOD101_VAL_DIR=/path/to/food101_val10 python -m pytest tests -q
+```
+
+The full Colab run is in `notebooks/Food101_Profiling.ipynb`, raw results in `benchmarks/results/inference_colab_l4.jsonl`, and every measurement (including the RTX 4060 laptop runs, single-image and DataLoader profiles) in [`PROFILING_RESULTS.md`](PROFILING_RESULTS.md).
 
 ## Frontend (Next.js)
 
