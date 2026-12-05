@@ -1,0 +1,18 @@
+# Local development dependencies: notebook, training, benchmarks, tests.
+# (requirements.txt is the slimmer CPU-only list used for deploying the API.)
+#
+# PyTorch is NOT listed here on purpose. Install the CUDA build first, because the
+# plain `pip install torch` on Windows gives you a CPU-only build:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+# then:
+#   pip install -r requirements-dev.txt
+torchvision
+fastapi
+uvicorn[standard]
+python-multipart
+pillow
+matplotlib
+scikit-learn
+jupyter
+pytest
+pandas

@@ -22,3 +22,12 @@ Thumbs.db
 *.pt
 *.pth
 *.ckpt
+
+# Profiling artifacts
+benchmarks/traces/
+*.onnx
+*.engine
+*.nsys-rep
+*.zip
+
+benchmarks/results/
